@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+mkdir -p models
+download() {
+    if [ ! -f "$2" ]; then
+        curl -fLsS --retry 2 -o "$2.part" "$1"
+        mv "$2.part" "$2"
+    fi
+}
+download https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-UD-Q4_K_XL.gguf models/qwen.gguf
+download https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin models/whisper.bin

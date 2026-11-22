@@ -1,0 +1,4 @@
+/build/
+/models/*
+/.jarvis/
+.DS_Store

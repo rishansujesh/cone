@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+umask 077
+cd "$(dirname "$0")/.."
+data="$HOME/Library/Application Support/JARVIS"
+mkdir -p "$data"
+key="$data/server.key"
+if [ ! -s "$key" ]; then
+    temp=$(mktemp "$data/key.XXXXXX")
+    trap 'rm -f "$temp"' EXIT
+    /usr/bin/openssl rand -hex 32 > "$temp"
+    mv "$temp" "$key"
+    trap - EXIT
+fi
+exec llama-server -m models/qwen.gguf --host 127.0.0.1 --port 31881 \
+    --ctx-size 4096 --parallel 1 --reasoning off --no-ui --api-key-file "$key"
