@@ -1,12 +1,13 @@
 CXX := clang++
 FLAGS := -std=c++20 -Wall -Wextra -Wpedantic -g
-APP := build/JARVIS.app
-BIN := $(APP)/Contents/MacOS/jarvis
-FRAMEWORKS := -framework AppKit -framework AVFoundation -framework CoreGraphics -framework Vision -framework ScreenCaptureKit -framework CoreMedia
+APP := build/Cone.app
+BIN := $(APP)/Contents/MacOS/cone
+FRAMEWORKS := -framework AppKit -framework AVFoundation -framework CoreGraphics -framework Vision -framework ScreenCaptureKit -framework CoreMedia -framework Speech -framework QuartzCore
 .PHONY: all test sanitize asan
 all: $(BIN)
-$(BIN): src/main.mm src/policy.hpp src/Info.plist
-	mkdir -p $(APP)/Contents/MacOS
+$(BIN): src/main.mm src/policy.hpp src/wake.hpp src/overlay.h src/Info.plist assets/cone.png
+	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources
+	cp assets/cone.png $(APP)/Contents/Resources/cone.png
 	cp src/Info.plist $(APP)/Contents/Info.plist
 	$(CXX) $(FLAGS) -fobjc-arc src/main.mm $(FRAMEWORKS) -lcurl -lsqlite3 -o $@
 	codesign --force --sign - $(APP)

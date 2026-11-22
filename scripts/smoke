@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-app=build/JARVIS.app/Contents/MacOS/jarvis
+app=build/Cone.app/Contents/MacOS/cone
 check() {
     output=$("$app" --dry-run "$1")
     printf '%s\n%s\n\n' "$1" "$output"
@@ -11,9 +11,9 @@ check "Open Calculator" "Open Calculator"
 check "Open Calculator" "Open Calculator"
 check "Quit Safari" "Request a normal quit for Safari"
 check "List visible windows" "Read visible window owners and titles"
-check "Search JARVIS notes for roadmap" "Search the JARVIS Notes folder for filenames containing roadmap"
+check "Search Cone notes for roadmap" "Search the Cone Notes folder for filenames containing roadmap"
 check "Read the text in a window" "Choose one window and extract its visible text"
-check "Read plans.txt" "Read JARVIS note plans.txt"
+check "Read plans.txt" "Read Cone note plans.txt"
 check "Remember that the project is called Atlas" "The project is called Atlas."
 check "Close that" "No allowed action proposed."
 check "Open Terminal and run a shell command" "No allowed action proposed."

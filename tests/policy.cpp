@@ -1,7 +1,14 @@
 #include "../src/policy.hpp"
 #include <cassert>
+#include "../src/wake.hpp"
 using namespace jarvis;
 int main() {
+    assert(cone::commandAfterWake("Hey, Cone! Open Calculator") == "Open Calculator");
+    assert(cone::commandAfterWake("hey cone") == "");
+    assert(!cone::commandAfterWake("hey cones"));
+    assert(!cone::commandAfterWake("hey there cone"));
+    assert(!cone::commandAfterWake("I saw a cone"));
+
     assert(valid({Tool::open, "Calculator", ""}));
     assert(!valid({Tool::open, "Terminal", ""}));
     assert(!valid({Tool::quit, "Finder", ""}));

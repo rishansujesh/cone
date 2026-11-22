@@ -1,3 +1,6 @@
+#import <Speech/Speech.h>
+#import "overlay.h"
+#include "wake.hpp"
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -268,15 +271,15 @@ static NSString* label(const Action& a) {
         case Tool::focus: return [@"Focus " stringByAppendingString:ns(a.target)];
         case Tool::quit: return [@"Request a normal quit for " stringByAppendingString:ns(a.target)];
         case Tool::windows: return @"Read visible window owners and titles";
-        case Tool::search: return [@"Search the JARVIS Notes folder for filenames containing " stringByAppendingString:ns(a.target)];
-        case Tool::read: return [@"Read JARVIS note " stringByAppendingString:ns(a.target)];
-        case Tool::note: return [NSString stringWithFormat:@"Create JARVIS note %@ with contents:\n%@", ns(a.target), ns(a.text)];
+        case Tool::search: return [@"Search the Cone Notes folder for filenames containing " stringByAppendingString:ns(a.target)];
+        case Tool::read: return [@"Read Cone note " stringByAppendingString:ns(a.target)];
+        case Tool::note: return [NSString stringWithFormat:@"Create Cone note %@ with contents:\n%@", ns(a.target), ns(a.text)];
         case Tool::remember: return [@"Save this fact locally:\n" stringByAppendingString:ns(a.text)];
         case Tool::capture: return @"Choose one window and extract its visible text";
     }
 }
 
-@interface Jarvis : NSObject <NSApplicationDelegate, SCContentSharingPickerObserver>
+@interface Jarvis : NSObject <NSApplicationDelegate, SCContentSharingPickerObserver, AVSpeechSynthesizerDelegate>
 @property(nonatomic, strong) NSWindow* window;
 @property(nonatomic, strong) NSTextField* input;
 @property(nonatomic, strong) NSButton* submit;
@@ -286,16 +289,35 @@ static NSString* label(const Action& a) {
 @property(nonatomic, strong) AVAudioRecorder* recorder;
 @property(nonatomic, strong) NSURL* recordingFolder;
 @property(nonatomic, strong) AVSpeechSynthesizer* speech;
+@property(nonatomic, strong) AVSpeechUtterance* activeUtterance;
 @property(nonatomic, strong) NSButton* speak;
 @property(nonatomic) NSUInteger generation;
 @property(nonatomic) BOOL busy;
 @property(nonatomic) BOOL picking;
+@property(nonatomic, strong) ConeOverlay* overlay;
+@property(nonatomic, strong) NSStatusItem* statusItem;
+@property(nonatomic, strong) NSMenuItem* wakeItem;
+@property(nonatomic, strong) NSMenuItem* voiceItem;
+@property(nonatomic, copy) void (^reviewAction)(void);
+@property(nonatomic, strong) AVAudioEngine* wakeEngine;
+@property(nonatomic, strong) SFSpeechRecognitionTask* wakeTask;
+@property(nonatomic, strong) SFSpeechAudioBufferRecognitionRequest* wakeRequest;
+@property(nonatomic, strong) SFSpeechRecognizer* recognizer;
+@property(nonatomic, copy) NSString* wakeCommand;
+@property(nonatomic) NSUInteger wakeEpoch;
+@property(nonatomic) NSUInteger speechRevision;
+@property(nonatomic) BOOL wakeEnabled;
+@property(nonatomic) BOOL heardWake;
+@property(nonatomic) NSUInteger wakeFailures;
+@property(nonatomic) NSUInteger overlayEpoch;
 @end
 
 @implementation Jarvis
 - (void)append:(NSString*)value {
     NSString* line = [value stringByAppendingString:@"\n\n"];
-    [self.log.textStorage appendAttributedString:[[NSAttributedString alloc] initWithString:line]];
+    [self.log.textStorage appendAttributedString:[[NSAttributedString alloc] initWithString:line attributes:@{
+        NSForegroundColorAttributeName:NSColor.labelColor, NSFontAttributeName:[NSFont systemFontOfSize:13]
+    }]];
     if (self.log.string.length > 60000) {
         NSRange trim = [self.log.string rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 10000)];
         [self.log.textStorage deleteCharactersInRange:trim];
@@ -307,12 +329,81 @@ static NSString* label(const Action& a) {
     self.submit.enabled = !working;
     self.record.enabled = !working || self.recorder != nil;
     self.stop.enabled = working;
+    if (working && !self.heardWake && self.wakeEngine) [self stopWake];
+}
+- (void)resumeWake {
+    if (self.wakeEnabled && !self.busy && !self.activeUtterance && !self.wakeEngine)
+        [self startWake];
+}
+- (void)say:(NSString*)text {
+    if (self.speak.state != NSControlStateValueOn || !text.length) return;
+    [self stopWake];
+    NSString* brief = text.length > 180 ? @"The result is in the activity window." : text;
+    [self.speech stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+    self.activeUtterance = [AVSpeechUtterance speechUtteranceWithString:brief];
+    [self.speech speakUtterance:self.activeUtterance];
+}
+- (void)speechSynthesizer:(AVSpeechSynthesizer*)speaker didFinishSpeechUtterance:(AVSpeechUtterance*)utterance {
+    (void)speaker;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.activeUtterance != utterance) return;
+        self.activeUtterance = nil;
+        [self resumeWake];
+    });
+}
+- (void)speechSynthesizer:(AVSpeechSynthesizer*)speaker didCancelSpeechUtterance:(AVSpeechUtterance*)utterance {
+    [self speechSynthesizer:speaker didFinishSpeechUtterance:utterance];
 }
 - (void)finish:(NSString*)result {
+    self.reviewAction = nil;
     [self append:result];
-    if (self.speak.state == NSControlStateValueOn && !self.recorder)
-        [self.speech speakUtterance:[AVSpeechUtterance speechUtteranceWithString:@"See the activity log for the result."]];
+    [self.overlay show:@"Cone" detail:result listening:NO approval:NO];
+    const auto epoch = ++self.overlayEpoch;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (epoch != self.overlayEpoch || self.busy) return;
+        if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+            [self.overlay hide];
+            return;
+        }
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
+            context.duration = 0.22;
+            self.overlay.card.animator.alphaValue = 0;
+        } completionHandler:^{
+            if (epoch == self.overlayEpoch) [self.overlay hide];
+        }];
+    });
+    [self say:result];
     [self setWorking:NO];
+    [self resumeWake];
+}
+- (void)openActivity:(id)sender {
+    (void)sender;
+    [self.window makeKeyAndOrderFront:nil];
+    [self.window makeFirstResponder:self.input];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+- (void)toggleVoice:(id)sender {
+    if (sender != self.speak)
+        self.speak.state = self.speak.state == NSControlStateValueOn ? NSControlStateValueOff : NSControlStateValueOn;
+    self.voiceItem.state = self.speak.state;
+    [NSUserDefaults.standardUserDefaults setBool:self.speak.state == NSControlStateValueOn forKey:@"speakReplies"];
+    if (self.speak.state == NSControlStateValueOff) {
+        [self.speech stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+        [self resumeWake];
+    }
+}
+- (void)reviewFromOverlay:(id)sender {
+    (void)sender;
+    void (^review)(void) = self.reviewAction;
+    if (!review) return;
+    self.reviewAction = nil;
+    [self.overlay hide];
+    review();
+}
+- (void)dismissOverlay:(id)sender {
+    (void)sender;
+    if (self.busy) [self cancel:nil];
+    else { ++self.overlayEpoch; [self.overlay hide]; }
 }
 - (void)applicationDidFinishLaunching:(NSNotification*)notification {
     (void)notification;
@@ -324,8 +415,24 @@ static NSString* label(const Action& a) {
     self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 640, 500)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
         backing:NSBackingStoreBuffered defer:NO];
-    self.window.title = @"JARVIS";
+    self.window.title = @"Cone";
+    self.window.releasedWhenClosed = NO;
     self.speech = [AVSpeechSynthesizer new];
+    self.speech.delegate = self;
+    self.overlay = [[ConeOverlay alloc] initWithTarget:self approve:@selector(reviewFromOverlay:)
+                                                   dismiss:@selector(dismissOverlay:)];
+    self.statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+    self.statusItem.button.title = @"Cone";
+    NSMenu* menu = [NSMenu new];
+    NSMenuItem* activity = [menu addItemWithTitle:@"Open Cone" action:@selector(openActivity:) keyEquivalent:@""];
+    activity.target = self;
+    self.wakeItem = [menu addItemWithTitle:@"Listen for “Hey Cone”" action:@selector(toggleWake:) keyEquivalent:@""];
+    self.wakeItem.target = self;
+    self.voiceItem = [menu addItemWithTitle:@"Spoken replies" action:@selector(toggleVoice:) keyEquivalent:@""];
+    self.voiceItem.target = self;
+    [menu addItem:NSMenuItem.separatorItem];
+    [menu addItemWithTitle:@"Quit Cone" action:@selector(terminate:) keyEquivalent:@"q"];
+    self.statusItem.menu = menu;
     self.input = [NSTextField textFieldWithString:@""];
     self.input.placeholderString = @"Try “Open Calculator”";
     self.input.target = self;
@@ -333,12 +440,17 @@ static NSString* label(const Action& a) {
     self.submit = [NSButton buttonWithTitle:@"Propose" target:self action:@selector(run:)];
     self.record = [NSButton buttonWithTitle:@"Record" target:self action:@selector(recordCommand:)];
     self.stop = [NSButton buttonWithTitle:@"Cancel" target:self action:@selector(cancel:)];
-    self.speak = [NSButton checkboxWithTitle:@"Speak result alerts" target:nil action:nil];
+    self.speak = [NSButton checkboxWithTitle:@"Spoken replies" target:self action:@selector(toggleVoice:)];
+    id speaking = [NSUserDefaults.standardUserDefaults objectForKey:@"speakReplies"];
+    self.speak.state = !speaking || [speaking boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+    self.voiceItem.state = self.speak.state;
     NSStackView* actions = [NSStackView stackViewWithViews:@[self.submit, self.record, self.stop, self.speak]];
     NSScrollView* scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0,0,600,360)];
     scroll.hasVerticalScroller = YES;
     self.log = [[NSTextView alloc] initWithFrame:scroll.contentView.bounds];
     self.log.editable = NO;
+    self.log.textContainerInset = NSMakeSize(10, 10);
+    self.log.backgroundColor = NSColor.textBackgroundColor;
     self.log.verticallyResizable = YES;
     self.log.autoresizingMask = NSViewWidthSizable;
     self.log.textContainer.widthTracksTextView = YES;
@@ -369,11 +481,12 @@ static NSString* label(const Action& a) {
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)sender {
     (void)sender;
-    return YES;
+    return NO;
 }
 - (void)cancel:(id)sender {
     (void)sender;
     ++self.generation;
+    [self stopWake];
     [self.speech stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
     if (self.recorder) {
         [self.recorder stop];
@@ -387,7 +500,12 @@ static NSString* label(const Action& a) {
         SCContentSharingPicker.sharedPicker.active = NO;
         self.picking = NO;
     }
-    [self finish:@"Canceled. Pending results will be ignored."];
+    [self append:@"Canceled."];
+    self.reviewAction = nil;
+    ++self.overlayEpoch;
+    [self.overlay hide];
+    [self setWorking:NO];
+    [self resumeWake];
 }
 - (void)run:(id)sender {
     (void)sender;
@@ -403,6 +521,8 @@ static NSString* label(const Action& a) {
         [self append:@"The next command stays in the input field until you choose Propose again."];
     }
     [self setWorking:YES];
+    ++self.overlayEpoch;
+    [self.overlay show:@"Preparing action…" detail:command listening:NO approval:NO];
     const NSUInteger generation = ++self.generation;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
@@ -423,12 +543,40 @@ static NSString* label(const Action& a) {
                 [alert addButtonWithTitle:@"Cancel"];
                 NSButton* allow = [alert addButtonWithTitle:@"Approve"];
                 allow.keyEquivalent = @"";
-                [alert beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse button) {
-                    auto accepted = review->decide(button == NSAlertSecondButtonReturn);
-                    if (!accepted) { [self finish:@"Action canceled or approval expired."]; return; }
-                    [self append:[@"Approved · " stringByAppendingString:label(*accepted)]];
-                    [self execute:*accepted];
-                }];
+                __block BOOL decided = NO;
+                __weak auto weakSelf = self;
+                void (^resolve)(BOOL) = ^(BOOL yes) {
+                    Jarvis* me = weakSelf;
+                    if (!me || generation != me.generation) return;
+                    decided = YES;
+                    auto accepted = review->decide(yes);
+                    if (!accepted) { [me finish:@"Action canceled or approval expired."]; return; }
+                    [me append:[@"Approved · " stringByAppendingString:label(*accepted)]];
+                    [me execute:*accepted];
+                };
+                NSString* preview = label(review->preview());
+                // Long previews get a full native sheet so approval is never based on truncated text.
+                const bool fits = preview.length <= 64 &&
+                    [preview rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location == NSNotFound;
+                self.reviewAction = ^{
+                    Jarvis* me = weakSelf;
+                    if (!me || generation != me.generation) return;
+                    if (fits) { resolve(YES); return; }
+                    [me openActivity:nil];
+                    [alert beginSheetModalForWindow:me.window completionHandler:^(NSModalResponse button) {
+                        resolve(button == NSAlertSecondButtonReturn);
+                    }];
+                };
+                self.overlay.approve.title = fits ? @"Approve" : @"Review action";
+                [self.overlay show:@"Approve this action?" detail:preview listening:NO approval:YES];
+                [self say:(review->preview().tool == Tool::note || review->preview().tool == Tool::remember)
+                    ? @"Review the proposed action." : [preview stringByAppendingString:@"?"]];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                    if (generation != self.generation || !self.busy || decided) return;
+                    self.reviewAction = nil;
+                    if (alert.window.sheetParent) [self.window endSheet:alert.window returnCode:NSAlertFirstButtonReturn];
+                    else [self finish:@"Approval expired."];
+                });
             });
         }
     });
@@ -544,6 +692,159 @@ static NSString* label(const Action& a) {
     });
 }
 
+- (void)stopWake {
+    ++self.wakeEpoch;
+    if (self.wakeEngine) {
+        [self.wakeEngine.inputNode removeTapOnBus:0];
+        [self.wakeEngine stop];
+        self.wakeEngine = nil;
+    }
+    [self.wakeRequest endAudio];
+    [self.wakeTask cancel];
+    self.wakeRequest = nil;
+    self.wakeTask = nil;
+    self.wakeCommand = nil;
+    self.heardWake = NO;
+}
+- (void)disableWake:(NSString*)reason {
+    self.wakeEnabled = NO;
+    self.wakeItem.state = NSControlStateValueOff;
+    self.statusItem.button.title = @"Cone";
+    [self stopWake];
+    if (reason.length) {
+        [self append:reason];
+        if (self.busy) [self finish:reason];
+        else {
+            ++self.overlayEpoch;
+            [self.overlay show:@"Wake word unavailable" detail:reason listening:NO approval:NO];
+        }
+    }
+}
+- (void)toggleWake:(id)sender {
+    (void)sender;
+    if (self.wakeEnabled) {
+        const BOOL listening = self.heardWake;
+        [self disableWake:nil];
+        if (listening) [self cancel:nil];
+        return;
+    }
+    self.wakeEnabled = YES;
+    self.wakeFailures = 0;
+    self.wakeItem.state = NSControlStateValueOn;
+    [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!self.wakeEnabled) return;
+            if (status != SFSpeechRecognizerAuthorizationStatusAuthorized) {
+                [self disableWake:@"Allow Speech Recognition for Cone in System Settings to use the wake phrase."];
+                return;
+            }
+            [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!self.wakeEnabled) return;
+                    if (!granted) [self disableWake:@"Allow Microphone access for Cone in System Settings."];
+                    else [self resumeWake];
+                });
+            }];
+        });
+    }];
+}
+- (void)submitWake {
+    NSString* command = [self.wakeCommand copy];
+    [self stopWake];
+    [self setWorking:NO];
+    if (!command.length) { [self finish:@"I didn’t catch a command."]; return; }
+    self.input.stringValue = command;
+    [self append:[@"Heard · " stringByAppendingString:command]];
+    [self run:nil];
+    if (!self.busy) [self resumeWake];
+}
+- (void)startWake {
+    if (!self.wakeEnabled || self.wakeEngine || self.busy || self.activeUtterance) return;
+    if ([SFSpeechRecognizer authorizationStatus] != SFSpeechRecognizerAuthorizationStatusAuthorized ||
+        [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) return;
+    self.recognizer = [[SFSpeechRecognizer alloc] initWithLocale:[NSLocale localeWithLocaleIdentifier:@"en-US"]];
+    if (!self.recognizer.supportsOnDeviceRecognition) {
+        [self disableWake:@"On-device English speech recognition is unavailable on this Mac."];
+        return;
+    }
+    AVAudioEngine* engine = [AVAudioEngine new];
+    AVAudioInputNode* mic = engine.inputNode;
+    AVAudioFormat* audioFormat = [mic outputFormatForBus:0];
+    if (audioFormat.sampleRate <= 0 || !audioFormat.channelCount) {
+        [self disableWake:@"Cone couldn’t find an available microphone."];
+        return;
+    }
+    SFSpeechAudioBufferRecognitionRequest* request = [SFSpeechAudioBufferRecognitionRequest new];
+    request.requiresOnDeviceRecognition = YES;
+    request.shouldReportPartialResults = YES;
+    request.contextualStrings = @[@"Hey Cone"];
+    [mic installTapOnBus:0 bufferSize:1024 format:audioFormat
+                   block:^(AVAudioPCMBuffer* buffer, AVAudioTime* time) {
+        (void)time;
+        [request appendAudioPCMBuffer:buffer];
+    }];
+    self.wakeEngine = engine;
+    self.wakeRequest = request;
+    NSError* error = nil;
+    if (![engine startAndReturnError:&error]) {
+        [self disableWake:@"Cone couldn’t start the microphone."];
+        return;
+    }
+    self.statusItem.button.title = @"Cone ·";
+    const auto epoch = ++self.wakeEpoch;
+    __weak auto weakSelf = self;
+    self.wakeTask = [self.recognizer recognitionTaskWithRequest:request
+        resultHandler:^(SFSpeechRecognitionResult* result, NSError* failure) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            Jarvis* me = weakSelf;
+            if (!me || me.wakeEpoch != epoch) return;
+            if (result) me.wakeFailures = 0;
+            auto tail = cone::commandAfterWake(utf8(result.bestTranscription.formattedString));
+            if (tail) {
+                if (!me.heardWake) {
+                    me.heardWake = YES;
+                    ++me.overlayEpoch;
+                    [me setWorking:YES];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 9 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                        if (me.wakeEpoch == epoch && me.heardWake) [me submitWake];
+                    });
+                }
+                NSString* command = ns(*tail);
+                if (![command isEqualToString:me.wakeCommand]) {
+                    me.wakeCommand = command;
+                    [me.overlay show:@"Listening…" detail:command listening:YES approval:NO];
+                    const auto revision = ++me.speechRevision;
+                    if (command.length) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1400 * NSEC_PER_MSEC),
+                        dispatch_get_main_queue(), ^{
+                        if (me.wakeEpoch == epoch && me.heardWake && me.speechRevision == revision)
+                            [me submitWake];
+                    });
+                }
+            }
+            if (result.isFinal || failure) {
+                if (me.heardWake) { [me submitWake]; return; }
+                const BOOL noSpeech = [failure.domain isEqualToString:@"kAFAssistantErrorDomain"] && failure.code == 1110;
+                if (failure && !noSpeech && ++me.wakeFailures >= 3) {
+                    [me disableWake:@"Local speech recognition stopped. Turn “Hey Cone” on again to retry."];
+                    return;
+                }
+                [me stopWake];
+                const auto retry = me.wakeEpoch;
+                const auto delay = failure && !noSpeech ? 2 * NSEC_PER_SEC : NSEC_PER_SEC / 3;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), dispatch_get_main_queue(), ^{
+                    if (me.wakeEpoch == retry) [me resumeWake];
+                });
+            }
+        });
+    }];
+    // Rotate idle recognition sessions so an old transcript cannot grow indefinitely.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (self.wakeEpoch != epoch || self.heardWake) return;
+        [self stopWake];
+        [self resumeWake];
+    });
+}
+
 - (void)recordCommand:(id)sender {
     (void)sender;
     if (self.recorder) {
@@ -552,6 +853,7 @@ static NSString* label(const Action& a) {
         self.recorder = nil;
         self.record.title = @"Record";
         self.record.enabled = NO;
+        [self.overlay show:@"Transcribing…" detail:@"" listening:NO approval:NO];
         NSURL* folder = self.recordingFolder;
         self.recordingFolder = nil;
         if (duration < 0.25) {
@@ -585,7 +887,9 @@ static NSString* label(const Action& a) {
                 if (!command.length) { [self finish:@"No command transcribed. Check the Whisper setup and try again."]; return; }
                 self.input.stringValue = command;
                 [self setWorking:NO];
+                [self.overlay hide];
                 [self append:@"Transcript ready. Edit it if needed, then choose Propose."];
+                [self resumeWake];
             });
         });
         return;
@@ -608,6 +912,8 @@ static NSString* label(const Action& a) {
                 AVLinearPCMIsBigEndianKey: @NO};
             self.recorder = [[AVAudioRecorder alloc] initWithURL:audio settings:options error:nil];
             if (![self.recorder record]) { [self cancel:nil]; return; }
+            ++self.overlayEpoch;
+            [self.overlay show:@"Listening…" detail:@"Press Stop recording when you’re done." listening:YES approval:NO];
             self.record.title = @"Stop recording";
             self.record.enabled = YES;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
