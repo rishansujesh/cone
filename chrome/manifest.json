@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Kon Chrome Bridge",
+  "version": "0.1.0",
+  "description": "Run explicitly approved Kon actions in LinkedIn and ChatGPT tabs.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqCsipZKeDvb8d+wSQvIYpfnvwaLN+YXC9Xgy2DX1gYuFscLAI/KJU/foGmq7jDhsSSYpCQtWwudXo2wYk3j9Zi5bw3gb7Sp3z3fcYOos8mHJQXSgM/fxH8k68FDW2RXQRb8JXZKkJesH9F7AICLh0qwXrfkCJYir07NecKhuF+jfUiOggvcFEXisezj0Ebm/lDwhADqw4OIp3sBw+yDOsnaca3FkaIkiKuEAb7e0CMYP+d5HdHNIZqH9djpZ62oTcAmMhOnmytFd2qb5pbRzwbumKNwj8KJqrbhYLyF5hIs5b3n8GdD4qG8jHVzrOKE+sQOPtqTQJJ/lid1Hj7kYxwIDAQAB",
+  "permissions": [
+    "nativeMessaging"
+  ],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.linkedin.com/feed/*",
+        "https://www.linkedin.com/in/*",
+        "https://chatgpt.com/"
+      ],
+      "js": [
+        "actions.js",
+        "page.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}
