@@ -8,5 +8,9 @@ download() {
         mv "$2.part" "$2"
     fi
 }
-download https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-UD-Q4_K_XL.gguf models/qwen.gguf
+download https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/9f870da1e1c96da710c13926d36c6946bb7ebb38/Qwen3.5-9B-Q4_K_M.gguf models/qwen-9b-bench.gguf
+printf '%s  %s\n' 03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8 models/qwen-9b-bench.gguf | shasum -a 256 -c
+if [ "${1:-}" = "--with-4b" ]; then
+    download https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-UD-Q4_K_XL.gguf models/qwen.gguf
+fi
 download https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin models/whisper.bin

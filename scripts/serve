@@ -2,6 +2,21 @@
 set -eu
 umask 077
 cd "$(dirname "$0")/.."
+model="${1:-9b}"
+case "$model" in
+    4b) model_path=models/qwen.gguf ;;
+    9b) model_path=models/qwen-9b-bench.gguf ;;
+    *.gguf) model_path=$model ;;
+    *) printf 'Usage: %s [4b|9b|/path/to/model.gguf]\n' "$0" >&2; exit 2 ;;
+esac
+if [ ! -f "$model_path" ]; then
+    printf 'Model file not found: %s\n' "$model_path" >&2
+    exit 1
+fi
+if lsof -nP -iTCP:31881 -sTCP:LISTEN -t >/dev/null 2>&1; then
+    printf 'A server is already listening on port 31881. Stop it before switching models.\n' >&2
+    exit 1
+fi
 data="$HOME/Library/Application Support/JARVIS"
 mkdir -p "$data"
 key="$data/server.key"
@@ -12,5 +27,6 @@ if [ ! -s "$key" ]; then
     mv "$temp" "$key"
     trap - EXIT
 fi
-exec llama-server -m models/qwen.gguf --host 127.0.0.1 --port 31881 \
+printf 'Starting %s with one model slot and a 4096-token context.\n' "$model_path"
+exec llama-server -m "$model_path" --host 127.0.0.1 --port 31881 \
     --ctx-size 4096 --parallel 1 --reasoning off --no-ui --api-key-file "$key"
